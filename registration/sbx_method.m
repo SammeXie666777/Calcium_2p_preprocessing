@@ -394,6 +394,8 @@ classdef sbx_method
             % Group the .sbx files by rid and pair each rid with its behavior file.
             % recs.ref / recs.refTif: reference .sbx paths (no extension) and output names.
             % recs.sessions: rid, name, sbx (paths, by segment), behavFile, refTif, refSbx.
+            % recs.zstacks: rid, sbx (path, no extension), color ('red'/'green'),
+            % channel, dir (output folder under dateDir); empty unless cfg.zstack.enable.
             ridPos = cfg.RidPosition;
             segPos = 3 - ridPos;
             refRegex = ['^' strrep(cfg.refid, 'd', '\d') '$'];
@@ -426,6 +428,14 @@ classdef sbx_method
             bases = reshape(fullfile(dateDir, regexprep(names(order), '\.sbx$', '')), 1, []);
             isRef = ~cellfun(@isempty, regexp(strcat(tok(:, 1), '_', tok(:, 2))', refRegex, 'once'));
 
+            % z stacks (cfg.zstack.enable): the last two non-reference segments of
+            % every rid; kept out of the sessions. Without cfg.zstack: none.
+            isStack = false(size(rids));
+            recs.zstacks = struct('rid', {}, 'sbx', {}, 'color', {}, 'channel', {}, 'dir', {});
+            if isfield(cfg, 'zstack') && isfield(cfg.zstack, 'enable') && cfg.zstack.enable
+                [isStack, recs.zstacks] = findZstacks(bases, rids, isRef, cfg);
+            end
+
             % behavior files: <anything>_<rid>_<yyyy.mm.dd>_<HH.MM.SS>.mat (not an .sbx info .mat)
             [mnames, btok] = listMatching(dateDir, '*.mat', ...
                 '_(\d{3})_(\d{4}\.\d{2}\.\d{2})_\d{2}\.\d{2}\.\d{2}\.mat$', 2);
@@ -447,7 +457,7 @@ classdef sbx_method
             end
 
             recs.sessions = struct('rid', {}, 'name', {}, 'sbx', {}, 'behavFile', {}, 'refTif', {}, 'refSbx', {});
-            sessRids = unique(rids(~isRef));
+            sessRids = unique(rids(~isRef & ~isStack));
             if isempty(sessRids)
                 fprintf('  ! only reference recording(s) in this folder, no session to process\n');
             end
@@ -482,10 +492,20 @@ classdef sbx_method
                     refSbx = recs.ref{k};
                 end
                 recs.sessions(end+1) = struct('rid', rid, 'name', [stem '_rec' rid], ...
-                    'sbx', {bases(strcmp(rids, rid) & ~isRef)}, 'behavFile', fullfile(dateDir, mnames{cand}), ...
+                    'sbx', {bases(strcmp(rids, rid) & ~isRef & ~isStack)}, 'behavFile', fullfile(dateDir, mnames{cand}), ...
                     'refTif', refTif, 'refSbx', refSbx);
             end
-            fprintf('  found %d session(s), %d reference file(s)\n', numel(recs.sessions), numel(recs.ref));
+            % z stack output folder: the session folder of its rid, else zstack_rec<rid>
+            for k = 1:numel(recs.zstacks)
+                s = find(strcmp({recs.sessions.rid}, recs.zstacks(k).rid), 1);
+                if isempty(s)
+                    recs.zstacks(k).dir = ['zstack_rec' recs.zstacks(k).rid];
+                else
+                    recs.zstacks(k).dir = recs.sessions(s).name;
+                end
+            end
+            fprintf('  found %d session(s), %d reference file(s), %d z stack(s)\n', ...
+                numel(recs.sessions), numel(recs.ref), numel(recs.zstacks));
         end
 
         function movies = splitMovies(behavFile, ttlField)
@@ -769,6 +789,54 @@ function [names, tok, other] = listMatching(folder, pattern, regex, nTok)
     tok = cell(0, nTok);
     if any(ok)
         tok = vertcat(t{ok});
+    end
+end
+
+function [isStack, zs] = findZstacks(bases, rids, isRef, cfg)
+    % The last two non-reference segments (ascending) of every rid are its red and
+    % green z stacks. The one that saved the red channel (cfg.refChannel) is red;
+    % if both or neither did, cfg.zstack.order gives the colours in segment order.
+    % A rid whose candidates are longer than cfg.zstack.maxFrames has no stack
+    % (older layout: those are session segments).
+    z = cfg.zstack;
+    isStack = false(size(rids));
+    zs = struct('rid', {}, 'sbx', {}, 'color', {}, 'channel', {}, 'dir', {});
+    chan = struct('red', cfg.refChannel, 'green', cfg.funcChannel);
+    for rid = reshape(unique(rids), 1, [])
+        idx = find(strcmp(rids, rid{1}) & ~isRef);
+        if numel(idx) < 2
+            fprintf('  ! rid %s: fewer than 2 non-reference segments, no z stack\n', rid{1});
+            continue
+        end
+        idx = idx(end-1:end);
+        info = cellfun(@sbx_method.info, bases(idx), 'UniformOutput', false);
+        info = [info{:}];
+        [~, nm] = cellfun(@fileparts, bases(idx), 'UniformOutput', false);
+        nFr = [info.nFramesDisk];
+        if any(nFr > z.maxFrames)
+            fprintf(['  ! rid %s: last two segments (%s) have %s frames (> zstack.maxFrames = %d); ' ...
+                'kept as session segments, no z stack\n'], rid{1}, strjoin(nm, ', '), mat2str(nFr), z.maxFrames);
+            continue
+        end
+        hasRed = arrayfun(@(s) ismember(chan.red, s.chs), info);
+        if xor(hasRed(1), hasRed(2))
+            color = {'green', 'green'};
+            color{hasRed} = 'red';
+        else
+            color = cellstr(z.order);
+        end
+        isStack(idx) = true;          % out of the session even if a channel is missing
+        for k = 1:2
+            ch = chan.(color{k});
+            if ~ismember(ch, info(k).chs)
+                fprintf('  ! %s: taken as the %s z stack but channel %d was not saved (channels %s); skipped\n', ...
+                    nm{k}, color{k}, ch, mat2str(info(k).chs));
+                continue
+            end
+            zs(end+1) = struct('rid', rid{1}, 'sbx', bases{idx(k)}, 'color', color{k}, ...
+                'channel', ch, 'dir', ''); %#ok<AGROW>
+            fprintf('  o rid %s: %s = %s z stack (channel %d, %d frames)\n', rid{1}, nm{k}, color{k}, ch, nFr(k));
+        end
     end
 end
 
